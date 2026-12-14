@@ -225,3 +225,118 @@ def enviar_correos_pendientes(
                 pass
 
     return resumen
+
+
+def construir_html_sugerencia(
+    nombre_quien_regala: str,
+    nombre_amigo: str,
+    sugerencia: str,
+) -> str:
+    regala_esc = escape(nombre_quien_regala)
+    amigo_esc = escape(nombre_amigo)
+    sug_html = escape(sugerencia.strip()).replace("\n", "<br>")
+    return f"""\
+<!DOCTYPE html>
+<html lang="es">
+  <body style="margin:0;padding:24px;background:#f6f1ea;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+    <div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e5ddd3;">
+      <div style="background:#166534;color:#ffffff;padding:22px 24px;text-align:center;">
+        <h1 style="margin:0;font-size:21px;">💡 Nuevas sugerencias de regalo</h1>
+      </div>
+      <div style="padding:26px 24px;line-height:1.6;">
+        <p style="margin-top:0;">¡Hola, <strong>{regala_esc}</strong>!</p>
+        <p>Tu Amigo Navideño, <strong>{amigo_esc}</strong>, acaba de enviar nuevas sugerencias de detalles o regalos para ayudarte a elegir:</p>
+        <div style="margin:20px 0;padding:18px;background:#f0fdf4;border:2px dashed #166534;border-radius:10px;font-size:15px;color:#14532d;">
+          {sug_html}
+        </div>
+        <p style="margin-bottom:0;color:#4b5563;font-size:14px;">
+          Recuerda que este mensaje fue enviado de forma secreta desde la app: {amigo_esc} no sabe que tú eres su Amigo Navideño. ¡Feliz Navidad! 🎁
+        </p>
+      </div>
+    </div>
+  </body>
+</html>
+"""
+
+
+def enviar_sugerencia_regalo(
+    config: AppConfig,
+    nombre_quien_regala: str,
+    email_quien_regala: str,
+    nombre_amigo: str,
+    sugerencia: str,
+) -> None:
+    """Envía por Brevo API (HTTPS) o SMTP las sugerencias al participante que regala."""
+    asunto = f"💡 Sugerencias de regalo de tu Amigo Navideño ({nombre_amigo})"
+    html = construir_html_sugerencia(nombre_quien_regala, nombre_amigo, sugerencia)
+
+    if config.usa_brevo:
+        headers = {
+            "accept": "application/json",
+            "content-type": "application/json",
+            "api-key": config.brevo_api_key,
+        }
+        payload = {
+            "sender": {
+                "name": config.smtp_from_name,
+                "email": config.remitente_email,
+            },
+            "to": [
+                {
+                    "name": nombre_quien_regala,
+                    "email": email_quien_regala,
+                }
+            ],
+            "subject": asunto,
+            "htmlContent": html,
+        }
+        try:
+            resp = requests.post(BREVO_ENDPOINT, headers=headers, json=payload, timeout=20)
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Error de red al enviar sugerencia por Brevo: {exc}") from exc
+        if not resp.ok:
+            raise RuntimeError(
+                f"Brevo rechazó el envío de la sugerencia (HTTP {resp.status_code}): {resp.text}"
+            )
+        return
+
+    if not config.smtp_configurado:
+        raise RuntimeError(
+            "Configura `BREVO_API_KEY` (recomendado en Streamlit Cloud) o SMTP en Secrets para enviar correos."
+        )
+
+    msg = EmailMessage()
+    msg["Subject"] = asunto
+    msg["From"] = formataddr((config.smtp_from_name, config.remitente_email))
+    msg["To"] = email_quien_regala
+    msg.set_content(
+        f"¡Hola, {nombre_quien_regala}!\n\n"
+        f"Tu Amigo Navideño, {nombre_amigo}, envió nuevas sugerencias de regalo:\n\n"
+        f"{sugerencia.strip()}\n\n"
+        "¡Recuerda mantener el secreto!\n"
+    )
+    msg.add_alternative(html, subtype="html")
+
+    smtp_password = config.smtp_password.strip()
+    if "gmail.com" in config.smtp_host.lower():
+        smtp_password = smtp_password.replace(" ", "")
+
+    server = None
+    try:
+        if config.smtp_port == 465:
+            server = smtplib.SMTP_SSL(config.smtp_host, config.smtp_port, timeout=20)
+        else:
+            server = smtplib.SMTP(config.smtp_host, config.smtp_port, timeout=20)
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+        server.login(config.smtp_user, smtp_password)
+        server.send_message(msg)
+    except (smtplib.SMTPException, OSError) as exc:
+        raise RuntimeError(f"No se pudo enviar la sugerencia por SMTP: {exc}") from exc
+    finally:
+        if server is not None:
+            try:
+                server.quit()
+            except Exception:
+                pass

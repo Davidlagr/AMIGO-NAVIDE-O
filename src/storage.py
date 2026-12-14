@@ -88,6 +88,12 @@ class BaseStorage(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def agregar_sugerencia_participante(
+        self, participante_id: int, sugerencia: str
+    ) -> dict:
+        raise NotImplementedError
+
+    @abstractmethod
     def sorteo_ejecutado(self) -> tuple[bool, str | None]:
         raise NotImplementedError
 
@@ -260,6 +266,38 @@ class SupabaseStorage(BaseStorage):
             raise StorageError(
                 f"Error eliminando participante en Supabase ({resp.status_code}): {resp.text}"
             )
+
+    def agregar_sugerencia_participante(
+        self, participante_id: int, sugerencia: str
+    ) -> dict:
+        texto = sugerencia.strip()
+        if len(texto) < 3:
+            raise ValueError("Escribe una sugerencia de al menos 3 caracteres.")
+        if len(texto) > 1000:
+            raise ValueError("La sugerencia no debe superar los 1000 caracteres.")
+
+        participantes = {p["id"]: p for p in self.listar_participantes()}
+        actual = participantes.get(participante_id)
+        if not actual:
+            raise StorageError("No se encontró el participante seleccionado.")
+
+        previos = (actual.get("gustos") or "").strip()
+        nuevo_texto = f"{previos}\n• {texto}" if previos else f"• {texto}"
+        resp = self._request(
+            "PATCH",
+            "participantes",
+            params={"id": f"eq.{participante_id}"},
+            json_body={"gustos": nuevo_texto},
+        )
+        if not resp.ok:
+            # Si la columna gustos no existe aún en Supabase, no bloqueamos el envío del correo
+            if resp.status_code == 400 and "gustos" in resp.text.lower():
+                return actual
+            raise StorageError(
+                f"Error guardando sugerencia en Supabase ({resp.status_code}): {resp.text}"
+            )
+        rows = resp.json()
+        return rows[0] if rows else actual
 
     def sorteo_ejecutado(self) -> tuple[bool, str | None]:
         resp = self._request(
@@ -580,6 +618,34 @@ class SQLiteStorage(BaseStorage):
             )
             if cur.rowcount == 0:
                 raise StorageError("No se encontró el participante seleccionado.")
+
+    def agregar_sugerencia_participante(
+        self, participante_id: int, sugerencia: str
+    ) -> dict:
+        texto = sugerencia.strip()
+        if len(texto) < 3:
+            raise ValueError("Escribe una sugerencia de al menos 3 caracteres.")
+        if len(texto) > 1000:
+            raise ValueError("La sugerencia no debe superar los 1000 caracteres.")
+
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, nombre, email, gustos, creado_en FROM participantes WHERE id = ?",
+                (participante_id,),
+            ).fetchone()
+            if not row:
+                raise StorageError("No se encontró el participante seleccionado.")
+            previos = (row["gustos"] or "").strip()
+            nuevo_texto = f"{previos}\n• {texto}" if previos else f"• {texto}"
+            conn.execute(
+                "UPDATE participantes SET gustos = ? WHERE id = ?",
+                (nuevo_texto, participante_id),
+            )
+            updated = conn.execute(
+                "SELECT id, nombre, email, gustos, creado_en FROM participantes WHERE id = ?",
+                (participante_id,),
+            ).fetchone()
+            return dict(updated)
 
     def sorteo_ejecutado(self) -> tuple[bool, str | None]:
         with self._connect() as conn:
